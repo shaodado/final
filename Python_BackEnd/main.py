@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from database import get_database
 from mcu_crawler import MCUAuthError, MCUCrawlerError, crawl_mcu_transcript
 from moodle_crawler import MoodleAuthError, MoodleCrawlerError, crawl_moodle_notifications
+from recommender import HybridCourseRecommender, normalize_course_key
 
 # =============================================================
 # 1. Pydantic 資料格式
@@ -265,6 +266,7 @@ app.add_middleware(
 # =============================================================
 
 db = get_database()
+course_recommender = HybridCourseRecommender(db)
 
 
 # =============================================================
@@ -874,6 +876,7 @@ def create_evaluation(eval_data: EvaluationCreate):
         new_eval["eval_id"] = next_id
 
         result = collection.insert_one(new_eval)
+        course_recommender.invalidate_cache()
 
         new_eval["_id"] = str(result.inserted_id)
 
@@ -1497,6 +1500,7 @@ def sync_and_get_courses(req: AutoSyncCoursesRequest):
             {"$set": update_fields},
             upsert=True,
         )
+        course_recommender.invalidate_cache()
 
         # 5. 回傳已通過且排序之課程（由大一到大四 asc 排序）
         passed_courses = [c for c in courses if c.get("is_passed")]
@@ -2465,6 +2469,7 @@ def sync_transcript(req: SyncTranscriptRequest):
             {"$set": update_fields},
             upsert=True,
         )
+        course_recommender.invalidate_cache()
 
         return {
             "success": True,
@@ -3092,13 +3097,12 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
             db["COURSE"].find({"$or": dept_query_or}).limit(200)
         )
 
-        # 學生已通過課程名稱集合（避免重複推薦）
+        # 學生已通過課程名稱集合（避免重複推薦，統一使用 normalize_course_key 對齊）
         passed_cnames = set()
         for r in passed_records:
             c_raw = r.get("course_name", "")
             if c_raw:
-                c_clean = re.sub(r"【.*?】|\[.*?\]", "", c_raw).strip()
-                passed_cnames.add(c_clean)
+                passed_cnames.add(normalize_course_key(c_raw))
 
         dept_electives = []
         seen_names = set()
@@ -3243,6 +3247,35 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
                         "eval_summary": "跨領域熱門選修，具備開闊視野",
                     })
 
+        # ---------------------------------------------------------
+        # 1.5 使用混合式協同過濾引擎 (User-Based + Item-Based + 測驗偏好 + 貝氏口碑) 對全部候選課排序
+        # ---------------------------------------------------------
+        extra_user_keys = [raw_uid]
+        if student:
+            for key_field in ("user_id", "student_id", "account"):
+                if student.get(key_field) is not None:
+                    extra_user_keys.append(student.get(key_field))
+
+        answers_payload = [
+            {
+                "id": a.id,
+                "question": a.question,
+                "selected_option": a.selected_option,
+            }
+            for a in req.answers
+        ]
+
+        cf_result = course_recommender.rank_candidates(
+            user_id=user_id,
+            candidates=dept_electives,
+            answers=answers_payload,
+            extra_user_keys=extra_user_keys,
+        )
+        ranked_electives = cf_result["ranked_candidates"]
+        cf_engine_mode = cf_result["engine_mode"]
+        cf_neighbor_count = cf_result["neighbor_count"]
+        user_history_count = cf_result["user_history_count"]
+
         electives_for_prompt = [
             {
                 "course_name": e["course_name"],
@@ -3254,17 +3287,22 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
                 "classroom": e["classroom"],
                 "grade": e["grade"],
                 "course_evaluation_info": e["eval_summary"],
+                "collaborative_filtering_info": e["cf_reason_tag"],
+                "hybrid_match_score": e["match_score"],
+                "similar_students_count": e["similar_students_count"],
+                "related_taken_courses": e["related_taken_courses"],
             }
-            for e in dept_electives[:30]
+            for e in ranked_electives[:12]
         ]
 
         # ---------------------------------------------------------
-        # 2. 構建 Gemini Prompt 要求參考課程評價，排列出推薦前三個選修課程並寫出原因
+        # 2. 構建 Gemini Prompt 要求結合協同過濾證據與課程評價，精選前三門選修並寫出原因
         # ---------------------------------------------------------
         prompt = f"""
 你是一位專業且熱忱的大學校園選課諮詢顧問與職涯規劃專家。
-學生剛剛完成了專屬的 3 題「選課趣味心理測驗（二選一）」，請根據其個人背景、3 題作答選擇、該系所開設之選修課程候選清單，以及【學長姐給予之課程評價訊息（甜度、涼度、收穫度與心得短評）】：
-為他【排列出推薦前三個選修課程】並詳細寫出包含課程評價依據的推薦原因！
+系統已先透過【混合式協同過濾演算法（User-Based 相似同學分析 + Item-Based 關聯課程分析 + 貝氏口碑評價 + 測驗偏好）】從全系選修中篩選出最匹配的前 12 門候選課程。
+請根據學生個人背景、3 題作答選擇、系統計算出的【協同過濾證據（collaborative_filtering_info、相似同學人數、關聯已修課）】以及【學長姐課程評價（甜度、涼度、收穫度與心得短評）】：
+為他【排列出推薦前三個選修課程】並詳細寫出結合協同過濾依據與課程評價的推薦原因！
 
 【學生檔案】
 - 姓名：{student_name}
@@ -3273,20 +3311,20 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
 - 已修學分：{total_credits} 學分
 - 平均成績：{f"{avg_score}分" if avg_score else "良好"}
 - 優勢科目：{', '.join(top_course_names) if top_course_names else '專業核心科目'}
+- 協同過濾配對狀態：已比對 {cf_neighbor_count} 位修課軌跡相似之同學（引擎模式：{cf_engine_mode}）
 
 【測驗題目與學生二選一作答】
 {answers_text}
 
-【該系所（{department}）目前開授之選修課程與課程評價清單】：
+【經協同過濾預排序之該系所（{department}）前 12 門候選選修清單】：
 {json.dumps(electives_for_prompt, ensure_ascii=False, indent=2)}
 
 【產出規範】
-1. 請從上述【候選清單】中，嚴選並排列出最契合該學生心理測驗結果的【前三個選修課程】（嚴格推薦 rank 1, rank 2, rank 3 三門課程，依推薦優先順序排列）！
+1. 請從上述【候選清單】中，嚴選並排列出最契合該學生的【前三個選修課程】（嚴格推薦 rank 1, rank 2, rank 3 三門課程，優先尊重協同過濾排名與測驗作答風格）！
 2. 為每一門推薦課程提供：
    - rank: 推薦順序數字 (1, 2, 3)
    - course_name: 課程名稱（必須完全取自候選清單）
-   - match_score: 匹配契合度百分比整數（例如 96, 92, 88）
-   - recommend_reason: 專屬推薦理由。⚠️ 必須明確參考並融入該課程的【課程評價訊息（例如學長姐給予之甜度、涼度、收穫度評價或心得短評）】作為回覆內容，並說明為何此課符合其作答風格與學習目標（約 35~65 字）！
+   - recommend_reason: 專屬推薦理由。⚠️ 必須同時融入【協同過濾依據（例如相似同學推薦、關聯已修課）】與【學長姐課程評價（甜度、涼度、收穫度或短評）】，並說明為何契合其作答風格（約 40~75 字）！
 3. 請嚴格以 JSON 格式回傳，切勿輸出任何非 JSON 的文字或 Markdown 註解，格式如下：
 {{
   "title": "測驗結果稱號（例如：『【{department}】實戰專案型架構師』）",
@@ -3296,20 +3334,17 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
     {{
       "rank": 1,
       "course_name": "選修課程名稱",
-      "match_score": 96,
-      "recommend_reason": "推薦理由說明（必須融入學長姐課程評價訊息與作答契合度）..."
+      "recommend_reason": "推薦理由說明（必須融入協同過濾依據、學長姐課程評價與作答契合度）..."
     }},
     {{
       "rank": 2,
       "course_name": "選修課程名稱",
-      "match_score": 92,
-      "recommend_reason": "推薦理由說明（必須融入學長姐課程評價訊息與作答契合度）..."
+      "recommend_reason": "推薦理由說明（必須融入協同過濾依據、學長姐課程評價與作答契合度）..."
     }},
     {{
       "rank": 3,
       "course_name": "選修課程名稱",
-      "match_score": 88,
-      "recommend_reason": "推薦理由說明（必須融入學長姐課程評價訊息與作答契合度）..."
+      "recommend_reason": "推薦理由說明（必須融入協同過濾依據、學長姐課程評價與作答契合度）..."
     }}
   ]
 }}
@@ -3318,120 +3353,117 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
         parsed = extract_json_from_text(ai_resp) if ai_resp else None
 
         # ---------------------------------------------------------
-        # 3. 整合 AI 推薦結果與資料庫實體課程屬性（確保前三個課程欄位齊全）
+        # 3. 整合協同過濾真實分數與 Gemini 推薦理由（確保前三個課程欄位齊全）
         # ---------------------------------------------------------
+        def _build_default_reason(c_item: Dict[str, Any], idx_num: int) -> str:
+            teacher_desc = (
+                f"由【{c_item['teacher']}】老師指導"
+                if c_item["teacher"] != "授課教師"
+                else "由專業師資群授課"
+            )
+            cf_clause = c_item.get("cf_reason_tag", "")
+            if c_item.get("eval_gains") or c_item.get("eval_sweetness"):
+                eval_clause = f"學長姐口碑佳（收穫度 {c_item.get('eval_gains', 4.5)}★、甜度 {c_item.get('eval_sweetness', 4.0)}★）"
+                if c_item.get("eval_comments"):
+                    eval_clause += f"，短評提及『{c_item['eval_comments'][0]}』"
+            else:
+                eval_clause = "為系上精選優質選修課程"
+            answer_ref = (
+                req.answers[idx_num % len(req.answers)].selected_option
+                if req.answers
+                else "核心學習主軸"
+            )
+            prefix = f"{cf_clause}。" if cf_clause else ""
+            return f"{prefix}同時契合你在測驗中選擇【{answer_ref}】的導向，{teacher_desc}，{eval_clause}，安排於{c_item.get('schedule', '校內時間')}，推薦列為本學期優先選修！"
+
+        def _format_ranked_course(c_item: Dict[str, Any], rank_num: int, reason_text: str) -> Dict[str, Any]:
+            return {
+                "rank": rank_num,
+                "course_id": c_item["course_id"],
+                "course_name": c_item["course_name"],
+                "credits": c_item["credits"],
+                "teacher": c_item["teacher"],
+                "grade": c_item["grade"],
+                "category": "選修",
+                "department": c_item["department"],
+                "capacity": c_item.get("capacity", 60),
+                "enrolled": c_item.get("enrolled", 0),
+                "schedule": c_item.get("schedule", "未公佈"),
+                "classroom": c_item.get("classroom", "未公佈"),
+                "syllabus_url": c_item.get("syllabus_url", "https://tch.mcu.edu.tw/sylwebqry/pro10_01.aspx"),
+                "match_score": c_item["match_score"],
+                "eval_sweetness": c_item.get("eval_sweetness"),
+                "eval_easiness": c_item.get("eval_easiness"),
+                "eval_gains": c_item.get("eval_gains"),
+                "eval_comments": c_item.get("eval_comments", []),
+                "eval_summary": c_item.get("eval_summary", ""),
+                "cf_score": c_item.get("cf_score"),
+                "cf_method": c_item.get("cf_method"),
+                "similar_students_count": c_item.get("similar_students_count", 0),
+                "related_taken_courses": c_item.get("related_taken_courses", []),
+                "cf_reason_tag": c_item.get("cf_reason_tag", ""),
+                "score_breakdown": c_item.get("score_breakdown", {}),
+                "recommend_reason": reason_text,
+            }
+
         final_ranked_courses = []
-        c_map = {e["course_name"]: e for e in dept_electives}
+        selected_course_names = set()
+        c_map = {e["course_name"]: e for e in ranked_electives}
 
         if parsed and isinstance(parsed.get("ranked_courses"), list):
             for idx, rc in enumerate(parsed["ranked_courses"][:3]):
-                rc_name = rc.get("course_name", "").strip()
+                rc_name = str(rc.get("course_name", "")).strip()
                 matched_course = c_map.get(rc_name)
-                if not matched_course:
+                if not matched_course and rc_name:
                     for k, v in c_map.items():
                         if rc_name in k or k in rc_name:
                             matched_course = v
                             break
-                if matched_course:
-                    final_ranked_courses.append({
-                        "rank": rc.get("rank", idx + 1),
-                        "course_id": matched_course["course_id"],
-                        "course_name": matched_course["course_name"],
-                        "credits": matched_course["credits"],
-                        "teacher": matched_course["teacher"],
-                        "grade": matched_course["grade"],
-                        "category": "選修",
-                        "department": matched_course["department"],
-                        "capacity": matched_course.get("capacity", 60),
-                        "enrolled": matched_course.get("enrolled", 0),
-                        "schedule": matched_course.get("schedule", "未公佈"),
-                        "classroom": matched_course.get("classroom", "未公佈"),
-                        "syllabus_url": matched_course.get("syllabus_url", "https://tch.mcu.edu.tw/sylwebqry/pro10_01.aspx"),
-                        "match_score": rc.get("match_score", 96 - idx * 4),
-                        "eval_sweetness": matched_course.get("eval_sweetness"),
-                        "eval_easiness": matched_course.get("eval_easiness"),
-                        "eval_gains": matched_course.get("eval_gains"),
-                        "eval_comments": matched_course.get("eval_comments", []),
-                        "eval_summary": matched_course.get("eval_summary", ""),
-                        "recommend_reason": rc.get(
-                            "recommend_reason",
-                            f"契合你在測驗中展現的學習偏好。參考學長姐評價：{matched_course.get('eval_summary', '好評推薦')}，由【{matched_course['teacher']}】老師授課，課程安排於{matched_course.get('schedule', '校內課堂')}，有助於專業深度擴展與實力養成。",
-                        ),
-                    })
+                if matched_course and matched_course["course_name"] not in selected_course_names:
+                    selected_course_names.add(matched_course["course_name"])
+                    reason_text = rc.get("recommend_reason") or _build_default_reason(
+                        matched_course, len(final_ranked_courses)
+                    )
+                    final_ranked_courses.append(
+                        _format_ranked_course(
+                            matched_course,
+                            len(final_ranked_courses) + 1,
+                            reason_text,
+                        )
+                    )
 
-        # 若 AI 未產出足夠 3 門排序或無 API 金鑰，使用智慧加權與評價匹配推薦前三個選修
-        if len(final_ranked_courses) < 3 and dept_electives:
-            chosen_texts = [a.selected_option for a in req.answers]
-            full_chosen = " ".join(chosen_texts)
+        # 若 Gemini 未產出完整 3 門或無 API 金鑰，以協同過濾混合演算法排序結果補齊至 3 門
+        if len(final_ranked_courses) < 3 and ranked_electives:
+            for c_item in ranked_electives:
+                if len(final_ranked_courses) >= 3:
+                    break
+                if c_item["course_name"] in selected_course_names:
+                    continue
+                selected_course_names.add(c_item["course_name"])
+                idx_num = len(final_ranked_courses)
+                final_ranked_courses.append(
+                    _format_ranked_course(
+                        c_item,
+                        idx_num + 1,
+                        _build_default_reason(c_item, idx_num),
+                    )
+                )
 
-            scored_candidates = []
-            for c_item in dept_electives:
-                score = 50
-                cname = c_item["course_name"]
+        # 依混合協同過濾分數確保前三名順序一致並重新標註 rank 1~3
+        final_ranked_courses.sort(
+            key=lambda x: (x.get("match_score", 0), x.get("similar_students_count", 0)),
+            reverse=True,
+        )
+        for i, item in enumerate(final_ranked_courses):
+            item["rank"] = i + 1
 
-                # 實作/專題/技術/實務導向加權
-                if any(w in full_chosen for w in ["實作", "專案", "專題", "技術", "作品", "實務"]):
-                    if any(w in cname for w in ["專題", "實務", "程式", "設計", "系統", "應用", "客運", "禮儀", "實習"]):
-                        score += 30
-
-                # 理論/管理/規劃/跨域導向加權
-                if any(w in full_chosen for w in ["理論", "跨領域", "視野", "規劃", "管理", "證照"]):
-                    if any(w in cname for w in ["管理", "規劃", "分析", "心理", "法規", "日語", "行銷", "研究"]):
-                        score += 30
-
-                # 參考課程評價加權：高收穫度與甜度顯著加分
-                if c_item.get("eval_gains"):
-                    score += int(float(c_item["eval_gains"]) * 5)
-                if c_item.get("eval_sweetness"):
-                    score += int(float(c_item["eval_sweetness"]) * 3)
-
-                # 深度與學分加權
-                if "深度" in full_chosen or "挑戰" in full_chosen:
-                    if c_item.get("credits", 0) >= 3:
-                        score += 15
-
-                scored_candidates.append((score, c_item))
-
-            scored_candidates.sort(key=lambda x: x[0], reverse=True)
-            top_picks = [c[1] for c in scored_candidates[:3]]
-
-            final_ranked_courses = []
-            for idx, c_item in enumerate(top_picks):
-                teacher_desc = f"由【{c_item['teacher']}】老師指導" if c_item['teacher'] != '授課教師' else "由專業師資群授課"
-
-                # 專屬且融入課程評價之推薦原因
-                if c_item.get("eval_gains") or c_item.get("eval_sweetness"):
-                    eval_clause = f"參考學長姐高評價（收穫度 {c_item.get('eval_gains', 4.5)}★、甜度 {c_item.get('eval_sweetness', 4.0)}★）"
-                    if c_item.get("eval_comments"):
-                        eval_clause += f"，學長姐心得提及『{c_item['eval_comments'][0]}』"
-                else:
-                    eval_clause = "此課程為系上推薦選修，教學評價優良且內容實用"
-
-                answer_ref = req.answers[idx % len(req.answers)].selected_option if req.answers else "核心學習主軸"
-                reason = f"契合你在測驗中選擇【{answer_ref}】的發展導向。{teacher_desc}，{eval_clause}，課堂安排於{c_item.get('schedule', '校內時間')}，適合列為本學期前三選修亮點！"
-
-                final_ranked_courses.append({
-                    "rank": idx + 1,
-                    "course_id": c_item["course_id"],
-                    "course_name": c_item["course_name"],
-                    "credits": c_item["credits"],
-                    "teacher": c_item["teacher"],
-                    "grade": c_item["grade"],
-                    "category": "選修",
-                    "department": c_item["department"],
-                    "capacity": c_item.get("capacity", 60),
-                    "enrolled": c_item.get("enrolled", 0),
-                    "schedule": c_item.get("schedule", "未公佈"),
-                    "classroom": c_item.get("classroom", "未公佈"),
-                    "syllabus_url": c_item.get("syllabus_url", "https://tch.mcu.edu.tw/sylwebqry/pro10_01.aspx"),
-                    "match_score": 96 - idx * 4,
-                    "eval_sweetness": c_item.get("eval_sweetness"),
-                    "eval_easiness": c_item.get("eval_easiness"),
-                    "eval_gains": c_item.get("eval_gains"),
-                    "eval_comments": c_item.get("eval_comments", []),
-                    "eval_summary": c_item.get("eval_summary", ""),
-                    "recommend_reason": reason,
-                })
+        used_gemini = bool(ai_resp and parsed)
+        if cf_engine_mode == "hybrid_cf":
+            recommendation_engine = "hybrid_cf_gemini" if used_gemini else "hybrid_cf_local"
+        elif cf_engine_mode == "dept_popularity_hybrid":
+            recommendation_engine = "dept_popularity_gemini" if used_gemini else "dept_popularity_local"
+        else:
+            recommendation_engine = "cold_start_gemini" if used_gemini else "cold_start_fallback"
 
         title = (
             parsed.get("title")
@@ -3441,12 +3473,17 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
         analysis = (
             parsed.get("analysis")
             if (parsed and parsed.get("analysis"))
-            else f"依據你在測驗中的二選一抉擇，結合你在{department}（{grade}）的學業階段與修課表現，顯示你具備明確的目標導向與主動實踐思維。"
+            else (
+                f"系統已結合你在{department}（{grade}）的修課歷程、{cf_neighbor_count} 位相似同學的選課軌跡（協同過濾），"
+                f"以及測驗中的二選一抉擇，為你精準篩選出最契合的選修方向。"
+                if cf_neighbor_count > 0
+                else f"依據你在測驗中的二選一抉擇，結合你在{department}（{grade}）的學業階段與學長姐課程口碑，顯示你具備明確的目標導向與主動實踐思維。"
+            )
         )
         advice = (
             parsed.get("advice")
             if (parsed and parsed.get("advice"))
-            else f"建議本學期安排 18~22 學分，以「1 門重型專業核心課」搭配推薦的前 3 門實用選修課程，並搭配通識課程調劑身心，以兼顧學業 GPA 與實務作品產出。"
+            else f"建議本學期安排 18~22 學分，以「1 門重型專業核心課」搭配協同過濾推薦的前 3 門高契合選修課程，並搭配通識課程調劑身心，以兼顧學業 GPA 與實務作品產出。"
         )
 
         return {
@@ -3457,7 +3494,10 @@ def recommend_courses_by_quiz(req: QuizRecommendRequest):
                 "department": department,
                 "ranked_courses": final_ranked_courses[:3],
                 "advice": advice,
-                "is_ai_generated": bool(ai_resp and parsed),
+                "is_ai_generated": used_gemini,
+                "recommendation_engine": recommendation_engine,
+                "cf_neighbor_count": cf_neighbor_count,
+                "user_history_count": user_history_count,
             },
         }
 

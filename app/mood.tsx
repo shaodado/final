@@ -80,6 +80,12 @@ type QuizAnswerRecord = {
   selected_option: string;
 };
 
+type QuizScoreBreakdown = {
+  collaborative?: number;
+  quiz_content?: number;
+  evaluation?: number;
+};
+
 type QuizRankedCourse = {
   rank: number;
   course_id: string;
@@ -100,6 +106,12 @@ type QuizRankedCourse = {
   eval_gains?: number | null;
   eval_comments?: string[];
   eval_summary?: string;
+  cf_score?: number | null;
+  cf_method?: string;
+  similar_students_count?: number;
+  related_taken_courses?: string[];
+  cf_reason_tag?: string;
+  score_breakdown?: QuizScoreBreakdown;
   recommend_reason: string;
 };
 
@@ -111,6 +123,9 @@ type QuizRecommendation = {
   ranked_courses: QuizRankedCourse[];
   recommended_courses?: string[];
   is_ai_generated?: boolean;
+  recommendation_engine?: string;
+  cf_neighbor_count?: number;
+  user_history_count?: number;
 };
 
 type Panel = "rate" | "quiz" | "details" | "reminder" | null;
@@ -1044,7 +1059,9 @@ export default function MoodScreen() {
                                 size={11}
                                 color="#F2C14E"
                               />
-                              <Text style={styles.aiTagText}>Gemini AI</Text>
+                              <Text style={styles.aiTagText}>
+                                協同過濾 × AI
+                              </Text>
                             </View>
                           </View>
                         </View>
@@ -1073,8 +1090,7 @@ export default function MoodScreen() {
                           >
                             <ActivityIndicator size="large" color="#F2C14E" />
                             <Text style={styles.panelCopy}>
-                              Gemini AI
-                              正在深入分析你的作答，並參照學長姐課程評價，生成前三選修推薦...
+                              正在啟動協同過濾演算法比對相似同學修課軌跡，並結合學長姐評價生成前三選修推薦...
                             </Text>
                           </View>
                         ) : quizRecommendation ? (
@@ -1086,11 +1102,33 @@ export default function MoodScreen() {
                                 color="#F2C14E"
                               />
                               <Text style={styles.recommendKicker}>
-                                {quizRecommendation.is_ai_generated !== false
-                                  ? "GEMINI AI 專屬選課分析報告"
-                                  : "你的測驗報告"}
+                                {quizRecommendation.recommendation_engine ===
+                                "hybrid_cf_gemini"
+                                  ? "協同過濾 × GEMINI AI 混合選課報告"
+                                  : quizRecommendation.recommendation_engine ===
+                                      "hybrid_cf_local"
+                                    ? "協同過濾（USER + ITEM CF）專屬推薦報告"
+                                    : quizRecommendation.is_ai_generated !==
+                                        false
+                                      ? "GEMINI AI × 口碑混合選課分析報告"
+                                      : "個人化選課分析報告"}
                               </Text>
                             </View>
+                            {typeof quizRecommendation.cf_neighbor_count ===
+                              "number" &&
+                            quizRecommendation.cf_neighbor_count > 0 ? (
+                              <View style={styles.cfMetaBadge}>
+                                <Ionicons
+                                  name="people-outline"
+                                  size={12}
+                                  color="#9AD8ED"
+                                />
+                                <Text style={styles.cfMetaBadgeText}>
+                                  已比對 {quizRecommendation.cf_neighbor_count}{" "}
+                                  位修課軌跡相似的同學（User + Item 協同過濾）
+                                </Text>
+                              </View>
+                            ) : null}
                             <Text style={styles.recommendTitle}>
                               {quizRecommendation.title}
                             </Text>
@@ -1320,6 +1358,91 @@ export default function MoodScreen() {
                                                   : "⭐ 參考課程評價：系上推薦優質開課選修，教學大綱豐富"}
                                               </Text>
                                             </View>
+
+                                            {course.cf_reason_tag ? (
+                                              <View style={styles.cfCardBox}>
+                                                <Text
+                                                  style={styles.cfCardTitle}
+                                                >
+                                                  🤝 協同過濾依據：
+                                                  {course.cf_reason_tag}
+                                                </Text>
+                                                {course.score_breakdown ? (
+                                                  <View
+                                                    style={
+                                                      styles.cfBreakdownRow
+                                                    }
+                                                  >
+                                                    {course.score_breakdown
+                                                      .collaborative != null ? (
+                                                      <View
+                                                        style={
+                                                          styles.cfBreakdownPill
+                                                        }
+                                                      >
+                                                        <Text
+                                                          style={
+                                                            styles.cfBreakdownText
+                                                          }
+                                                        >
+                                                          協同{" "}
+                                                          {Math.round(
+                                                            course
+                                                              .score_breakdown
+                                                              .collaborative
+                                                          )}
+                                                          分
+                                                        </Text>
+                                                      </View>
+                                                    ) : null}
+                                                    {course.score_breakdown
+                                                      .quiz_content != null ? (
+                                                      <View
+                                                        style={
+                                                          styles.cfBreakdownPill
+                                                        }
+                                                      >
+                                                        <Text
+                                                          style={
+                                                            styles.cfBreakdownText
+                                                          }
+                                                        >
+                                                          測驗{" "}
+                                                          {Math.round(
+                                                            course
+                                                              .score_breakdown
+                                                              .quiz_content
+                                                          )}
+                                                          分
+                                                        </Text>
+                                                      </View>
+                                                    ) : null}
+                                                    {course.score_breakdown
+                                                      .evaluation != null ? (
+                                                      <View
+                                                        style={
+                                                          styles.cfBreakdownPill
+                                                        }
+                                                      >
+                                                        <Text
+                                                          style={
+                                                            styles.cfBreakdownText
+                                                          }
+                                                        >
+                                                          口碑{" "}
+                                                          {Math.round(
+                                                            course
+                                                              .score_breakdown
+                                                              .evaluation
+                                                          )}
+                                                          分
+                                                        </Text>
+                                                      </View>
+                                                    ) : null}
+                                                  </View>
+                                                ) : null}
+                                              </View>
+                                            ) : null}
 
                                             <Pressable
                                               style={styles.syllabusButton}
@@ -3464,6 +3587,58 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "700",
     lineHeight: 17,
+  },
+  cfMetaBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginTop: 6,
+    alignSelf: "flex-start",
+    backgroundColor: "rgba(154,216,237,0.12)",
+    borderWidth: 1,
+    borderColor: "rgba(154,216,237,0.3)",
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  cfMetaBadgeText: {
+    color: "#9AD8ED",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  cfCardBox: {
+    backgroundColor: "rgba(154,216,237,0.11)",
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    borderWidth: 1,
+    borderColor: "rgba(154,216,237,0.32)",
+    marginTop: 5,
+    gap: 6,
+  },
+  cfCardTitle: {
+    color: "#C7F0FF",
+    fontSize: 12,
+    fontWeight: "700",
+    lineHeight: 17,
+  },
+  cfBreakdownRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  cfBreakdownPill: {
+    backgroundColor: "rgba(22,68,90,0.65)",
+    borderWidth: 1,
+    borderColor: "rgba(154,216,237,0.35)",
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  cfBreakdownText: {
+    color: "#E3F8FF",
+    fontSize: 11,
+    fontWeight: "700",
   },
   recommendReasonBox: {
     backgroundColor: "rgba(0,0,0,0.2)",
